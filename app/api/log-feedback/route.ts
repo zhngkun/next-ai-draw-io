@@ -1,12 +1,29 @@
-import { randomUUID } from "crypto"
 import { z } from "zod"
-import { getLangfuseClient } from "@/lib/langfuse"
+import { getLangfuseClient, scoreLatestTrace } from "@/lib/langfuse"
 import { getUserIdFromRequest } from "@/lib/user-id"
 
 const feedbackSchema = z.object({
     messageId: z.string().min(1).max(200),
     feedback: z.enum(["good", "bad"]),
     sessionId: z.string().min(1).max(200).optional(),
+    // The answer's own trace (answers saved before it was sent have none)
+    traceId: z
+        .string()
+        .regex(/^[0-9a-f]{32}$/)
+        .optional(),
+    // Why a bad answer was bad, picked and written after the vote
+    reasons: z
+        .array(
+            z.enum([
+                "wrong-diagram",
+                "messy-layout",
+                "ignored-request",
+                "too-slow",
+            ]),
+        )
+        .max(4)
+        .optional(),
+    note: z.string().max(1000).optional(),
 })
 
 export async function POST(req: Request) {
@@ -26,7 +43,7 @@ export async function POST(req: Request) {
         )
     }
 
-    const { messageId, feedback, sessionId } = data
+    const { messageId, feedback, sessionId, traceId, reasons, note } = data
 
     // Skip logging if no sessionId - prevents attaching to wrong user's trace
     if (!sessionId) {
@@ -37,74 +54,41 @@ export async function POST(req: Request) {
     const userId = getUserIdFromRequest(req)
 
     try {
-        // Find the most recent chat trace for this session to attach the score to
-        const tracesResponse = await langfuse.api.trace.list({
+        // Score the answer's trace, else the session's latest chat trace;
+        // without one, a standalone feedback trace carries the score. One
+        // score per answer: a changed vote or the reasons sent after it
+        // replace the one before.
+        const userNote = note?.trim() ?? ""
+        const comment = [
+            `User gave ${feedback} feedback.`,
+            reasons?.length && `Reasons: ${reasons.join(", ")}.`,
+            userNote && `Note: ${userNote}`,
+        ]
+            .filter(Boolean)
+            .join(" ")
+        await scoreLatestTrace(langfuse, {
             sessionId,
-            limit: 1,
+            traceId,
+            // By the answer's trace when known: an old chat opened again runs
+            // in a new session
+            scoreId: `feedback-${traceId ?? sessionId}-${messageId}`,
+            name: "user-feedback",
+            value: feedback === "good" ? 1 : 0,
+            comment,
+            metadata:
+                reasons?.length || userNote
+                    ? { reasons: reasons ?? [], note: userNote }
+                    : undefined,
+            fallbackTrace: {
+                name: "user-feedback",
+                userId,
+                input: { messageId, feedback },
+                metadata: {
+                    source: "feedback-button",
+                    note: "standalone - no chat trace found",
+                },
+            },
         })
-
-        const traces = tracesResponse.data || []
-        const latestTrace = traces[0]
-
-        if (!latestTrace) {
-            // No trace found for this session - create a standalone feedback trace
-            const traceId = randomUUID()
-            const timestamp = new Date().toISOString()
-
-            await langfuse.api.ingestion.batch({
-                batch: [
-                    {
-                        type: "trace-create",
-                        id: randomUUID(),
-                        timestamp,
-                        body: {
-                            id: traceId,
-                            name: "user-feedback",
-                            sessionId,
-                            userId,
-                            input: { messageId, feedback },
-                            metadata: {
-                                source: "feedback-button",
-                                note: "standalone - no chat trace found",
-                            },
-                            timestamp,
-                        },
-                    },
-                    {
-                        type: "score-create",
-                        id: randomUUID(),
-                        timestamp,
-                        body: {
-                            id: randomUUID(),
-                            traceId,
-                            name: "user-feedback",
-                            value: feedback === "good" ? 1 : 0,
-                            comment: `User gave ${feedback} feedback`,
-                        },
-                    },
-                ],
-            })
-        } else {
-            // Attach score to the existing chat trace
-            const timestamp = new Date().toISOString()
-
-            await langfuse.api.ingestion.batch({
-                batch: [
-                    {
-                        type: "score-create",
-                        id: randomUUID(),
-                        timestamp,
-                        body: {
-                            id: randomUUID(),
-                            traceId: latestTrace.id,
-                            name: "user-feedback",
-                            value: feedback === "good" ? 1 : 0,
-                            comment: `User gave ${feedback} feedback`,
-                        },
-                    },
-                ],
-            })
-        }
 
         return Response.json({ success: true, logged: true })
     } catch (error) {

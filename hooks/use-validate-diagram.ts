@@ -1,136 +1,85 @@
 "use client"
 
 /**
- * Hook for VLM-based diagram validation using AI SDK's useObject.
+ * Hook for VLM-based diagram validation: one request, one JSON result.
  */
 
-import { experimental_useObject as useObject } from "@ai-sdk/react"
 import { useCallback, useRef } from "react"
+import { useDictionary } from "@/hooks/use-dictionary"
+import { getSelectedAIConfig } from "@/hooks/use-model-config"
 import { getApiEndpoint } from "@/lib/base-path"
 import {
     type ValidationResult,
     ValidationResultSchema,
 } from "@/lib/validation-schema"
 
-export type { ValidationResult }
-
-// Default valid result for fallback cases
-const DEFAULT_VALID_RESULT: ValidationResult = {
-    valid: true,
-    issues: [],
-    suggestions: [],
-}
-
-interface UseValidateDiagramOptions {
-    onSuccess?: (result: ValidationResult) => void
-    onError?: (error: Error) => void
-}
-
-// Track pending validation promises for imperative API
-type PendingValidation = {
-    resolve: (result: ValidationResult) => void
-    reject: (error: Error) => void
-}
-
-export function useValidateDiagram(options: UseValidateDiagramOptions = {}) {
-    const { onSuccess, onError } = options
-    const pendingValidationRef = useRef<PendingValidation | null>(null)
-
-    const { object, submit, isLoading, error, stop } = useObject({
-        api: getApiEndpoint("/api/validate-diagram"),
-        schema: ValidationResultSchema,
-        onFinish: ({
-            object,
-            error: finishError,
-        }: {
-            object: ValidationResult | undefined
-            error: Error | undefined
-        }) => {
-            if (finishError) {
-                console.error(
-                    "[useValidateDiagram] Validation error:",
-                    finishError,
-                )
-                onError?.(finishError)
-                pendingValidationRef.current?.reject(finishError)
-                pendingValidationRef.current = null
-                return
-            }
-
-            if (object) {
-                const result = object as ValidationResult
-                onSuccess?.(result)
-                pendingValidationRef.current?.resolve(result)
-                pendingValidationRef.current = null
-            }
-        },
-        onError: (err: Error) => {
-            console.error("[useValidateDiagram] Stream error:", err)
-            onError?.(err)
-            pendingValidationRef.current?.reject(err)
-            pendingValidationRef.current = null
-        },
-    })
+export function useValidateDiagram() {
+    const dict = useDictionary()
+    // The running check's controller; a new check or cancel() aborts it
+    const controllerRef = useRef<AbortController | null>(null)
 
     /**
-     * Validate a diagram image.
-     * Returns a promise that resolves with the validation result.
+     * Validate a diagram image. A check that could not run rejects with the
+     * reason (the tool handler shows it on the diagram's card and goes on:
+     * the diagram is drawn already); a cancelled one with its AbortError.
      */
     const validate = useCallback(
         async (
             imageData: string,
             sessionId?: string,
         ): Promise<ValidationResult> => {
-            // Reject any pending validation to prevent promise leaks
-            if (pendingValidationRef.current) {
-                pendingValidationRef.current.reject(
-                    new Error("Validation superseded by new request"),
+            controllerRef.current?.abort()
+            const controller = new AbortController()
+            controllerRef.current = controller
+            try {
+                const res = await fetch(
+                    getApiEndpoint("/api/validate-diagram"),
+                    {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            // Read per request so a changed access code is
+                            // picked up
+                            "x-access-code": getSelectedAIConfig().accessCode,
+                        },
+                        body: JSON.stringify({ imageData, sessionId }),
+                        signal: controller.signal,
+                    },
                 )
-                pendingValidationRef.current = null
+                if (!res.ok) {
+                    // The server says why as { error, code }: the
+                    // dictionary's text for the code, in the page's
+                    // language, else the server's words (the quota, a
+                    // wrong access code)
+                    const { error, code } =
+                        (await res.json().catch(() => null)) ?? {}
+                    const reason =
+                        (dict.validation as Record<string, string>)[code] ??
+                        error
+                    throw new Error(
+                        typeof reason === "string"
+                            ? reason
+                            : `Validation request failed: ${res.status}`,
+                    )
+                }
+                return ValidationResultSchema.parse(await res.json())
+            } finally {
+                if (controllerRef.current === controller) {
+                    controllerRef.current = null
+                }
             }
-
-            return new Promise((resolve, reject) => {
-                // Store the promise handlers
-                pendingValidationRef.current = { resolve, reject }
-
-                // Submit the validation request
-                submit({ imageData, sessionId })
-            })
         },
-        [submit],
+        [dict],
     )
 
     /**
-     * Validate with fallback - returns default valid result on error.
-     * Use this to avoid blocking the user on validation failures.
+     * End a running check (the user pressed Stop): its promise rejects with
+     * an AbortError, so the tool handler can finish at once.
      */
-    const validateWithFallback = useCallback(
-        async (
-            imageData: string,
-            sessionId?: string,
-        ): Promise<ValidationResult> => {
-            try {
-                return await validate(imageData, sessionId)
-            } catch (error) {
-                console.warn(
-                    "[useValidateDiagram] Validation failed, using fallback:",
-                    error,
-                )
-                return DEFAULT_VALID_RESULT
-            }
-        },
-        [validate],
-    )
+    const cancel = useCallback(() => {
+        controllerRef.current?.abort()
+        controllerRef.current = null
+    }, [])
 
-    return {
-        // Validation functions
-        validate,
-        validateWithFallback,
-        stop,
-
-        // State
-        isValidating: isLoading,
-        partialResult: object as ValidationResult | undefined,
-        error,
-    }
+    return { validate, cancel }
 }

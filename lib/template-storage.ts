@@ -1,5 +1,6 @@
 import { type DBSchema, type IDBPDatabase, openDB } from "idb"
 import { nanoid } from "nanoid"
+import { isIndexedDBAvailable } from "./session-storage"
 
 // Constants
 const DB_NAME = "next-ai-drawio-templates"
@@ -14,7 +15,6 @@ export interface Template {
     description?: string
     createdAt: number
     updatedAt: number
-    clickCount: number
     runCount: number
     lastUsedAt: number
     pinned: boolean
@@ -24,12 +24,7 @@ export type TemplateCreateInput = Pick<Template, "prompt"> &
     Partial<
         Omit<
             Template,
-            | "id"
-            | "createdAt"
-            | "updatedAt"
-            | "clickCount"
-            | "runCount"
-            | "lastUsedAt"
+            "id" | "createdAt" | "updatedAt" | "runCount" | "lastUsedAt"
         >
     >
 
@@ -37,17 +32,13 @@ interface TemplateDB extends DBSchema {
     templates: {
         key: string
         value: Template
-        indexes: {
-            "by-updated": number
-            "by-pinned": number
-            "by-run-count": number
-            "by-last-used": number
-        }
     }
 }
 
-// Default title: first 20 chars of trimmed prompt, with ellipsis if truncated
-const DEFAULT_TITLE_MAX_LENGTH = 20
+// Default title: the start of the trimmed prompt, with ellipsis if truncated.
+// Long enough to tell apart prompts that begin alike ("Draw an AWS
+// architecture for..."); the list cuts off what does not fit its row
+const DEFAULT_TITLE_MAX_LENGTH = 60
 
 export function generateDefaultTitle(prompt: string): string {
     const trimmed = prompt.trim()
@@ -58,35 +49,20 @@ export function generateDefaultTitle(prompt: string): string {
 // Database singleton
 let dbPromise: Promise<IDBPDatabase<TemplateDB>> | null = null
 
+// Every failed call below drops the cached connection, so the next call opens
+// a new one: Safari can lose the connection of a page left in the background
+// ("Connection to Indexed Database server lost") and each request then fails
 async function getDB(): Promise<IDBPDatabase<TemplateDB>> {
     if (!dbPromise) {
         dbPromise = openDB<TemplateDB>(DB_NAME, DB_VERSION, {
             upgrade(db, oldVersion) {
                 if (oldVersion < 1) {
-                    if (!db.objectStoreNames.contains(STORE_NAME)) {
-                        const templateStore = db.createObjectStore(STORE_NAME, {
-                            keyPath: "id",
-                        })
-                        templateStore.createIndex("by-updated", "updatedAt")
-                        templateStore.createIndex("by-pinned", "pinned")
-                        templateStore.createIndex("by-run-count", "runCount")
-                        templateStore.createIndex("by-last-used", "lastUsedAt")
-                    }
+                    db.createObjectStore(STORE_NAME, { keyPath: "id" })
                 }
             },
         })
     }
     return dbPromise
-}
-
-// Check if IndexedDB is available
-export function isIndexedDBAvailable(): boolean {
-    if (typeof window === "undefined") return false
-    try {
-        return "indexedDB" in window && window.indexedDB !== null
-    } catch {
-        return false
-    }
 }
 
 // CRUD Operations
@@ -99,18 +75,8 @@ export async function getAllTemplates(): Promise<Template[]> {
         return sortTemplates(templates)
     } catch (error) {
         console.error("Failed to get templates:", error)
+        dbPromise = null
         return []
-    }
-}
-
-export async function getTemplate(id: string): Promise<Template | null> {
-    if (!isIndexedDBAvailable()) return null
-    try {
-        const db = await getDB()
-        return (await db.get(STORE_NAME, id)) || null
-    } catch (error) {
-        console.error("Failed to get template:", error)
-        return null
     }
 }
 
@@ -130,7 +96,6 @@ export async function createTemplate(
         description: input.description?.trim() || undefined,
         createdAt: now,
         updatedAt: now,
-        clickCount: 0,
         runCount: 0,
         lastUsedAt: 0,
         pinned: input.pinned ?? false,
@@ -142,6 +107,7 @@ export async function createTemplate(
         return template
     } catch (error) {
         console.error("Failed to create template:", error)
+        dbPromise = null
         return null
     }
 }
@@ -167,6 +133,7 @@ export async function updateTemplate(
         return updated
     } catch (error) {
         console.error("Failed to update template:", error)
+        dbPromise = null
         return null
     }
 }
@@ -179,6 +146,7 @@ export async function deleteTemplate(id: string): Promise<boolean> {
         return true
     } catch (error) {
         console.error("Failed to delete template:", error)
+        dbPromise = null
         return false
     }
 }
@@ -200,7 +168,6 @@ export async function duplicateTemplate(
             title: `${existing.title} ${copySuffix}`,
             createdAt: now,
             updatedAt: now,
-            clickCount: 0,
             runCount: 0,
             lastUsedAt: 0,
             pinned: false,
@@ -209,25 +176,12 @@ export async function duplicateTemplate(
         return duplicate
     } catch (error) {
         console.error("Failed to duplicate template:", error)
+        dbPromise = null
         return null
     }
 }
 
 // Usage tracking
-
-export async function incrementClickCount(id: string): Promise<void> {
-    if (!isIndexedDBAvailable()) return
-    try {
-        const db = await getDB()
-        const template = await db.get(STORE_NAME, id)
-        if (!template) return
-        template.clickCount += 1
-        template.updatedAt = Date.now()
-        await db.put(STORE_NAME, template)
-    } catch (error) {
-        console.error("Failed to increment click count:", error)
-    }
-}
 
 export async function incrementRunCount(id: string): Promise<void> {
     if (!isIndexedDBAvailable()) return
@@ -242,6 +196,7 @@ export async function incrementRunCount(id: string): Promise<void> {
         await db.put(STORE_NAME, template)
     } catch (error) {
         console.error("Failed to increment run count:", error)
+        dbPromise = null
     }
 }
 
@@ -251,13 +206,17 @@ export function searchTemplates(
     templates: Template[],
     query: string,
 ): Template[] {
-    if (!query.trim()) return templates
-    const lowerQuery = query.toLowerCase()
+    // The panel searches with what is typed in the box, spaces and all: a
+    // query with one around it still names the text the user means
+    const lowerQuery = query.trim().toLowerCase()
+    if (!lowerQuery) return templates
     return templates.filter((t) => {
         const titleMatch = t.title.toLowerCase().includes(lowerQuery)
         const descMatch =
             t.description?.toLowerCase().includes(lowerQuery) ?? false
-        return titleMatch || descMatch
+        // What the user remembers may be a word in the middle of the prompt
+        const promptMatch = t.prompt.toLowerCase().includes(lowerQuery)
+        return titleMatch || descMatch || promptMatch
     })
 }
 
@@ -359,14 +318,11 @@ export async function importTemplates(
         const now = Date.now()
         const newTemplate: Template = {
             id: nanoid(),
-            title:
-                String(t.title || "").trim() ||
-                generateDefaultTitle(String(t.prompt || "")),
-            prompt: String(t.prompt || "").trim(),
+            title: t.title.trim(),
+            prompt: t.prompt.trim(),
             description: t.description ? String(t.description) : undefined,
             createdAt: typeof t.createdAt === "number" ? t.createdAt : now,
             updatedAt: now,
-            clickCount: typeof t.clickCount === "number" ? t.clickCount : 0,
             runCount: typeof t.runCount === "number" ? t.runCount : 0,
             lastUsedAt: typeof t.lastUsedAt === "number" ? t.lastUsedAt : 0,
             pinned: typeof t.pinned === "boolean" ? t.pinned : false,
@@ -378,6 +334,7 @@ export async function importTemplates(
             imported++
         } catch (error) {
             console.error("Failed to import template:", error)
+            dbPromise = null
         }
     }
 

@@ -7,8 +7,9 @@ export const dynamic = "force-dynamic"
 
 export async function GET() {
     const models = await loadFlattenedServerModels()
+    // Any visitor can read this list: the names of the server's key and
+    // URL variables are for the chat route only
     return NextResponse.json({
-        models,
-        hasConfig: models.length > 0,
+        models: models.map(({ apiKeyEnv, baseUrlEnv, ...model }) => model),
     })
 }

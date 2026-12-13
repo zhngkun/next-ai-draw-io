@@ -33,12 +33,9 @@ import {
 import { Switch } from "@/components/ui/switch"
 import { useDictionary } from "@/hooks/use-dictionary"
 import { formatMessage } from "@/lib/i18n/utils"
-import {
-    FIXED_CRED_PROVIDERS,
-    PROVIDER_INFO,
-    type ProviderName,
-    SUGGESTED_MODELS,
-} from "@/lib/types/model-config"
+import { PROVIDERS, type ProviderName } from "@/lib/providers"
+import { STORAGE_KEYS } from "@/lib/storage"
+import { generateId } from "@/lib/types/model-config"
 import { cn } from "@/lib/utils"
 import {
     type AdminProvider,
@@ -66,12 +63,16 @@ function ProviderDetail({
     const [modelInput, setModelInput] = useState("")
     const [deleteOpen, setDeleteOpen] = useState(false)
     const [testing, setTesting] = useState<string | null>(null)
+    // detail: why the test failed, or the warning of a test that passed
+    // (the model answered without a tool call, which drawing needs)
     const [testResults, setTestResults] = useState<
-        Record<string, { ok: boolean; message: string }>
+        Record<string, { ok: boolean; message: string; detail?: string }>
     >({})
 
-    const info = PROVIDER_INFO[provider.provider]
-    const suggestions = (SUGGESTED_MODELS[provider.provider] || []).filter(
+    const info = PROVIDERS[provider.provider]
+    // Only providers that cannot list their models have a list here; for
+    // the others the admin types the model id
+    const suggestions = (info.models ?? []).filter(
         (m) => !provider.models.includes(m),
     )
 
@@ -87,6 +88,11 @@ function ProviderDetail({
         try {
             const data = await adminFetch("/api/admin/test-model", password, {
                 method: "POST",
+                // EdgeOne's function also checks the access code
+                headers: {
+                    "x-access-code":
+                        localStorage.getItem(STORAGE_KEYS.accessCode) || "",
+                },
                 body: JSON.stringify({ provider, modelId }),
             })
             setTestResults((prev) => ({
@@ -97,10 +103,18 @@ function ProviderDetail({
                           message: formatMessage(dict.admin.testOk, {
                               ms: data.responseTime,
                           }),
+                          detail: data.warning,
                       }
                     : {
                           ok: false,
-                          message: data.error || dict.admin.testFailed,
+                          message: dict.admin.testFailed,
+                          // A code without a text has its text in the
+                          // dictionary (a base URL without its /v1)
+                          detail:
+                              data.error ??
+                              (dict.errors.llm as Record<string, string>)[
+                                  data.code
+                              ],
                       },
             }))
         } catch (err) {
@@ -108,10 +122,8 @@ function ProviderDetail({
                 ...prev,
                 [modelId]: {
                     ok: false,
-                    message:
-                        err instanceof Error
-                            ? err.message
-                            : dict.admin.testFailed,
+                    message: dict.admin.testFailed,
+                    detail: err instanceof Error ? err.message : undefined,
                 },
             }))
         } finally {
@@ -225,6 +237,7 @@ function ProviderDetail({
                         </Button>
                         {suggestions.length > 0 && (
                             <Select
+                                value=""
                                 disabled={disabled}
                                 onValueChange={(v) => addModel(v)}
                             >
@@ -255,10 +268,15 @@ function ProviderDetail({
                         <ul className="divide-y">
                             {provider.models.map((modelId, index) => {
                                 const result = testResults[modelId]
+                                const resultColor = !result?.ok
+                                    ? "text-destructive"
+                                    : result.detail
+                                      ? "text-amber-600 dark:text-amber-400"
+                                      : "text-green-600 dark:text-green-400"
                                 return (
                                     <li
                                         key={modelId}
-                                        className="flex items-center gap-2 px-3 py-2"
+                                        className="flex flex-wrap items-center gap-x-2 px-3 py-2"
                                     >
                                         <span className="min-w-0 flex-1 truncate font-mono text-xs">
                                             {modelId}
@@ -276,12 +294,10 @@ function ProviderDetail({
                                             <span
                                                 className={cn(
                                                     "flex items-center gap-1 text-xs",
-                                                    result.ok
-                                                        ? "text-green-600 dark:text-green-400"
-                                                        : "text-destructive",
+                                                    resultColor,
                                                 )}
                                             >
-                                                {result.ok ? (
+                                                {result.ok && !result.detail ? (
                                                     <Check
                                                         className="h-3.5 w-3.5"
                                                         aria-hidden="true"
@@ -292,9 +308,7 @@ function ProviderDetail({
                                                         aria-hidden="true"
                                                     />
                                                 )}
-                                                <span className="max-w-48 truncate">
-                                                    {result.message}
-                                                </span>
+                                                {result.message}
                                             </span>
                                         )}
                                         <Button
@@ -347,6 +361,19 @@ function ProviderDetail({
                                                 aria-hidden="true"
                                             />
                                         </Button>
+                                        {/* On a line of its own, in full: a
+                                            provider's reason does not fit
+                                            next to the buttons */}
+                                        {result?.detail && (
+                                            <p
+                                                className={cn(
+                                                    "w-full whitespace-pre-line break-words pb-1 text-xs",
+                                                    resultColor,
+                                                )}
+                                            >
+                                                {result.detail}
+                                            </p>
+                                        )}
                                     </li>
                                 )
                             })}
@@ -390,12 +417,14 @@ function ProviderDetail({
 export function ModelsSection({
     providers,
     envProviders,
+    envHasDefaultModel,
     disabled,
     password,
     onChange,
 }: {
     providers: AdminProvider[]
     envProviders: EnvProvider[]
+    envHasDefaultModel: boolean
     disabled: boolean
     password: string
     onChange: (providers: AdminProvider[]) => void
@@ -409,10 +438,16 @@ export function ModelsSection({
 
     const addProvider = (provider: ProviderName) => {
         const newProvider: AdminProvider = {
-            id: crypto.randomUUID(),
+            // generateId works over plain HTTP; crypto.randomUUID needs HTTPS
+            id: generateId(),
             provider,
             models: [],
-            isDefault: providers.length === 0,
+            // Only the very first provider becomes the default, and only when
+            // the env config has no default that it would replace on save
+            isDefault:
+                providers.length === 0 &&
+                !envProviders.some((p) => p.isDefault) &&
+                !envHasDefaultModel,
         }
         onChange([...providers, newProvider])
         setSelectedId(newProvider.id)
@@ -438,8 +473,9 @@ export function ModelsSection({
 
     return (
         <div className="flex min-h-72 flex-col sm:flex-row">
-            {/* Provider list */}
-            <div className="flex w-full shrink-0 flex-col border-b sm:w-52 sm:border-b-0 sm:border-r">
+            {/* Provider list, wide enough for "Amazon Bedrock" beside its
+                source label and star */}
+            <div className="flex w-full shrink-0 flex-col border-b sm:w-64 sm:border-b-0 sm:border-r">
                 <div className="flex-1 space-y-1 p-2">
                     {providers.length === 0 && envProviders.length === 0 && (
                         <p className="px-2 py-6 text-center text-xs text-muted-foreground">
@@ -484,7 +520,7 @@ export function ModelsSection({
                         >
                             <ProviderLogo provider={p.provider} />
                             <span className="min-w-0 flex-1 truncate">
-                                {p.name || PROVIDER_INFO[p.provider].label}
+                                {p.name || PROVIDERS[p.provider].label}
                             </span>
                             {p.isDefault && (
                                 <Star
@@ -496,7 +532,9 @@ export function ModelsSection({
                     ))}
                 </div>
                 <div className="border-t p-2">
+                    {/* Always empty so picking the same type again still fires */}
                     <Select
+                        value=""
                         disabled={disabled}
                         onValueChange={(v) => addProvider(v as ProviderName)}
                     >
@@ -508,15 +546,20 @@ export function ModelsSection({
                             {dict.modelConfig.addProvider}
                         </SelectTrigger>
                         <SelectContent className="max-h-72">
-                            {(Object.keys(PROVIDER_INFO) as ProviderName[]).map(
+                            {(Object.keys(PROVIDERS) as ProviderName[]).map(
                                 (p) => {
                                     // Global-credential providers already in
                                     // the env config can't be added here —
-                                    // panel credentials would override theirs
+                                    // panel credentials would override theirs.
+                                    // The server accepts the provider of a
+                                    // lone AI_MODEL: more of its models are
+                                    // added here.
                                     const envBlocked =
-                                        FIXED_CRED_PROVIDERS.includes(p) &&
+                                        !!PROVIDERS[p].fixedCredentials &&
                                         envProviders.some(
-                                            (e) => e.provider === p,
+                                            (e) =>
+                                                e.provider === p &&
+                                                !e.loneModel,
                                         )
                                     return (
                                         <SelectItem
@@ -526,7 +569,7 @@ export function ModelsSection({
                                         >
                                             <div className="flex items-center gap-2">
                                                 <ProviderLogo provider={p} />
-                                                {PROVIDER_INFO[p].label}
+                                                {PROVIDERS[p].label}
                                                 {envBlocked && (
                                                     <span className="text-xs text-muted-foreground">
                                                         {
